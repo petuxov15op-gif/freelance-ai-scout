@@ -2,16 +2,20 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import re
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
-from .core import kwork_project_url, normalize_link, similar, text_hash
+from .core import kwork_project_url, normalize_link, normalize_text, similar, text_hash
 from .db import transaction
 from .models import (AIUsage, Analysis, Channel, ChannelCandidate, Feedback, Job,
                      JobSource, Message, MonitoringState, Notification, Outreach, OutreachReply,
                      SearchQuery, Setting, utcnow)
+
+OUTREACH_UNCONFIRMED = "Отправка не подтверждена"
+TELEGRAM_MENTION = re.compile(r"(?<![\w.])@[A-Za-z][A-Za-z0-9_]{4,31}\b")
 
 
 class Repository:
@@ -397,6 +401,28 @@ class Repository:
     def has_outreach(self, job_id: int) -> bool:
         with self.factory() as db:
             return db.get(Outreach, job_id) is not None
+
+    def reserve_outreach_recipient(self, job_id: int, peer_id: int) -> bool:
+        with transaction(self.factory) as db:
+            row = db.get(Outreach, job_id)
+            row.peer_id = peer_id
+            # Persist the recipient before Telegram is called and serialize competing writes in SQLite.
+            db.flush()
+            history = db.execute(
+                select(Outreach, Message.text).join(Message, Message.id == Outreach.source_id)
+                .where(Outreach.peer_id == peer_id, Outreach.job_id != job_id,
+                       or_(Outreach.sent_at.is_not(None), Outreach.problem.is_(None),
+                           Outreach.problem == OUTREACH_UNCONFIRMED))
+            )
+            cutoff = row.started_at - timedelta(days=1)
+            post = TELEGRAM_MENTION.sub("", db.get(Message, row.source_id).text)
+            draft = normalize_text(row.text)
+            for previous, previous_post in history:
+                if ((previous.sent_at or previous.started_at) >= cutoff or normalize_text(previous.text) == draft
+                        or similar(TELEGRAM_MENTION.sub("", previous_post), post)):
+                    db.delete(row)
+                    return False
+            return True
 
     def finish_outreach(self, job_id: int, peer_id: int | None, message_id: int | None = None,
                         sent_at: datetime | None = None, problem: str | None = None) -> None:

@@ -442,7 +442,9 @@ def test_outreach_only_uses_unambiguous_personal_contact(body, links, expected):
 @pytest.mark.asyncio
 async def test_auto_application_reply_and_report(repo):
     channel = repo.candidate(100, "job_feed", "Jobs", "", None, 70, "", [])
+    other_channel = repo.candidate(200, "another_feed", "Jobs 2", "", None, 70, "", [])
     repo.transition_channel(channel.id, "approved")
+    repo.transition_channel(other_channel.id, "approved")
     now = datetime.now(timezone.utc)
     source = SimpleNamespace(outreach_recipient=AsyncMock(return_value=SimpleNamespace(id=555)),
                              send_outreach=AsyncMock(return_value=SimpleNamespace(id=80, date=now)))
@@ -451,7 +453,9 @@ async def test_auto_application_reply_and_report(repo):
     class ReplyAI(FakeAI):
         async def ask(self, kind, text):
             if kind == "draft":
-                return {"draft": "Здравствуйте! Сверстаю сайт для кафе. Пришлёте макет?",
+                draft = ("Здравствуйте! Сделаю страницу с меню. Можете прислать список блюд?"
+                         if "меню" in text else "Здравствуйте! Сверстаю сайт для кафе. Пришлёте макет?")
+                return {"draft": draft,
                         "case_id": None, "draft_version": DRAFT_VERSION}
             return await super().ask(kind, text)
 
@@ -464,9 +468,13 @@ async def test_auto_application_reply_and_report(repo):
                                (2, body, published), (3, body, published)):
         item = SimpleNamespace(id=number, raw_text=text, date=date, media=None, fwd_from=None)
         service._save_item(channel, item)
+    rewritten = SimpleNamespace(id=1, raw_text="Нужно разработать сайт с меню ресторана. Пишите @another123",
+                                date=published, media=None, fwd_from=None)
+    service._save_item(other_channel, rewritten)
     await service.process_pending()
     await service.process_pending()
-    source.outreach_recipient.assert_awaited_once_with("client12345")
+    assert [call.args[0] for call in source.outreach_recipient.await_args_list] == ["client12345", "another123"]
+    assert len(repo.jobs()) == 3
     source.send_outreach.assert_awaited_once()
     sent = source.send_outreach.await_args.args[1]
     assert sent.startswith("Здравствуйте!")
@@ -487,6 +495,7 @@ async def test_auto_application_reply_and_report(repo):
     assert "Отправлено 1 · ответов получено 1" in report
     assert "@client12345" in report and "https://t.me/job_feed/2" in report
     assert "@doctor1234" not in report
+    assert "@another123" not in report
 
 
 @pytest.mark.asyncio

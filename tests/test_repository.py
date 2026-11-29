@@ -1,7 +1,9 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+import pytest
 
 from scout.models import Channel, Message
-from scout.repository import Repository
+from scout.repository import OUTREACH_UNCONFIRMED, Repository
 
 
 def test_channel_approval_and_rejection(repo):
@@ -32,6 +34,42 @@ def test_messages_cursor_and_duplicates(repo):
     assert created_a and not created_b and job_a.id == job_b.id
     assert repo.cursor(channel.id) == 2
     assert len(repo.pending_messages()) == 2
+
+
+@pytest.mark.parametrize(("post", "draft", "peer_id", "previous", "allowed"), [
+    ("Нужен бот для записи пациентов. Пишите @renamed123", "Могу разработать форму записи.", 500, "sent", False),
+    ("Требуется интеграция CRM.", "Здравствуйте, сделаю бота для записи. https://example.com/new", 500, "sent", False),
+    ("Требуется интеграция CRM.", "Подключу обмен заявками.", 500, "sent", True),
+    ("Нужен бот для записи пациентов. Пишите @renamed123", "Могу разработать форму записи.", 501, "sent", True),
+    ("Требуется интеграция CRM.", "Подключу обмен заявками.", 500, "reserved", False),
+    ("Требуется интеграция CRM.", "Подключу обмен заявками.", 500, "uncertain", False),
+    ("Нужен бот для записи пациентов. Пишите @renamed123", "Могу разработать форму записи.", 500, "rejected", True),
+])
+def test_outreach_reservation_uses_persisted_recipient_history(repo, post, draft, peer_id, previous, allowed):
+    channel = repo.candidate(100, "scoutjobs", "Jobs", "", None, 70, "", [])
+    now = datetime.now(timezone.utc)
+    old_at = now - timedelta(days=2)
+    original = repo.save_message(channel.id, 1, "Нужен бот для записи пациентов. Пишите @client123",
+                                 None, old_at, {})
+    first, _ = repo.attach_job(original)
+    assert repo.start_outreach(first.id, original.id, "client123",
+                               "Здравствуйте! Сделаю бота для записи. https://example.com/old")
+    if previous == "sent":
+        # This record was written before recipient reservation existed.
+        repo.finish_outreach(first.id, 500, message_id=10, sent_at=old_at)
+    else:
+        assert repo.reserve_outreach_recipient(first.id, 500)
+        if previous in {"uncertain", "rejected"}:
+            problem = OUTREACH_UNCONFIRMED if previous == "uncertain" else "Telegram отклонил отправку"
+            repo.finish_outreach(first.id, 500, problem=problem)
+
+    message = repo.save_message(channel.id, 2, post, None, now, {})
+    second, created = repo.attach_job(message)
+    assert created
+    restarted = Repository(repo.factory)
+    assert restarted.start_outreach(second.id, message.id, "renamed123", draft)
+    assert restarted.reserve_outreach_recipient(second.id, peer_id) is allowed
+    assert restarted.has_outreach(second.id) is allowed
 
 
 def test_notification_claim(repo):

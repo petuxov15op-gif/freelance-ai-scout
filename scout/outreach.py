@@ -13,6 +13,7 @@ from .ai import draft_problem
 from .core import synthetic_contact
 from .models import utcnow
 from .portfolio import CASES
+from .repository import OUTREACH_UNCONFIRMED
 from .telegram import USERNAME
 
 log = logging.getLogger(__name__)
@@ -96,6 +97,9 @@ class OutreachService:
                 if not self.enabled() or self.repo.setting("monitoring_paused") == "true":
                     self.repo.finish_outreach(job_id, None, problem="Отправка на паузе")
                     return
+                if not self.repo.reserve_outreach_recipient(job_id, recipient.id):
+                    log.info("Повторный автоотклик по заказу %s пропущен", job_id)
+                    return
                 peer_id = recipient.id
                 sent = await asyncio.wait_for(self.source.send_outreach(recipient, text), timeout=20)
             except (RPCError, ValueError) as exc:
@@ -106,7 +110,7 @@ class OutreachService:
                     self.set_enabled(False)
                     await self.bot.send_message(self.owner_id, "Telegram ограничил отправку. Автоотклики на паузе.")
             except Exception as exc:
-                problem = "Отправка не подтверждена" if peer_id else "Контакт временно недоступен"
+                problem = OUTREACH_UNCONFIRMED if peer_id else "Контакт временно недоступен"
                 self.repo.finish_outreach(job_id, peer_id, problem=problem)
                 log.warning("Автоотклик по заказу %s: %s", job_id, type(exc).__name__)
             else:
@@ -150,7 +154,7 @@ class OutreachService:
         pages = [heading + f"\nАвтоотклики {status}."]
         for row, title, link, reply_count in rows:
             when = utc(row.sent_at or row.started_at).astimezone(LOCAL_ZONE).strftime("%H:%M")
-            outcome = f"отправлено · ответов {reply_count}" if row.sent_at else row.problem or "Отправка не подтверждена"
+            outcome = f"отправлено · ответов {reply_count}" if row.sent_at else row.problem or OUTREACH_UNCONFIRMED
             entry = f"\n\n{when} · @{row.username} · {outcome}\n#{row.job_id} {title or 'Без названия'}"
             if link:
                 entry += "\n" + link
