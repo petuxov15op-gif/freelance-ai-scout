@@ -24,6 +24,11 @@ class Repository:
 
     def seed(self) -> None:
         with transaction(self.factory) as db:
+            if not db.get(Setting, "review_pilot_started_at"):
+                db.add(Setting(key="review_pilot_started_at", value=utcnow().isoformat()))
+                auto = db.get(Setting, "outreach_enabled_at")
+                if auto:
+                    auto.value = ""
             if not db.get(Setting, "instant_notifications_start_at"):
                 db.add(Setting(key="instant_notifications_start_at", value=utcnow().isoformat()))
             if not db.get(Setting, "kwork_auto_start_at"):
@@ -299,6 +304,80 @@ class Repository:
     def jobs(self, minimum_score: int = 0, limit: int = 10) -> list[Job]:
         with self.factory() as db:
             return list(db.scalars(select(Job).where(Job.score >= minimum_score).order_by(Job.created_at.desc()).limit(limit)))
+
+    def pending_review_rows(self, channel_id=None, since=None):
+        with self.factory() as db:
+            closed = select(JobSource.message_id).join(Job).where(
+                or_(Job.status.not_in(("new", "interesting")), Job.applied_at.is_not(None)))
+            query = select(Message, Channel).join(Channel).where(
+                Message.status == "pending", Channel.status == "approved", Message.id.not_in(closed))
+            if channel_id is not None:
+                query = query.where(Message.channel_id == channel_id)
+            if since is not None:
+                query = query.where(Message.published_at >= since)
+            return db.execute(query.order_by(Message.published_at.desc(), Message.id.desc())).all()
+
+    def source_message(self, message_id: int):
+        with self.factory() as db:
+            return db.get(Message, message_id)
+
+    def job_sources(self, job_id: int):
+        with self.factory() as db:
+            return db.execute(select(Message, Channel).join(Channel).join(JobSource)
+                              .where(JobSource.job_id == job_id).order_by(Message.id)).all()
+
+    def open_leads(self):
+        with self.factory() as db:
+            return db.execute(select(Job, Message, Channel).select_from(Job)
+                              .join(JobSource, JobSource.job_id == Job.id).join(Message, Message.id == JobSource.message_id)
+                              .join(Channel, Channel.id == Message.channel_id)
+                              .where(Job.status.in_(("new", "interesting")), Job.applied_at.is_(None),
+                                     Job.score.is_not(None), Channel.status == "approved")
+                              .order_by(Message.published_at.desc(), Job.id.desc())).all()
+
+    def awaiting_replies(self):
+        with self.factory() as db:
+            rows = db.execute(select(OutreachReply, Outreach.username, Job.title)
+                              .join(Outreach, Outreach.job_id == OutreachReply.job_id)
+                              .join(Job, Job.id == Outreach.job_id)
+                              .where(OutreachReply.handled.is_(False),
+                                     Job.status.not_in(("irrelevant", "rejected", "won", "paid")))
+                              .order_by(OutreachReply.received_at.desc(), OutreachReply.id.desc()))
+            newest = {}
+            for reply, username, title in rows:
+                newest.setdefault(reply.peer_id, (reply, username, title))
+            return list(newest.values())
+
+    def handle_reply_by_id(self, reply_id: int):
+        with self.factory() as db:
+            reply = db.get(OutreachReply, reply_id)
+            if reply:
+                self.handle_replies(reply.peer_id, reply.message_id)
+
+    def handle_replies(self, peer_id: int, through: int):
+        with transaction(self.factory) as db:
+            db.execute(update(OutreachReply).where(OutreachReply.peer_id == peer_id,
+                       OutreachReply.message_id <= through, OutreachReply.handled.is_(False)).values(handled=True))
+
+    def pilot_results(self):
+        start = datetime.fromisoformat(self.setting("review_pilot_started_at"))
+        with self.factory() as db:
+            rows = db.execute(select(Job, Outreach.peer_id).outerjoin(Outreach)
+                              .where(Job.applied_at >= start, Job.contact_status == "direct_free",
+                                     Job.contact_url.is_not(None)).order_by(Job.applied_at, Job.id)).all()
+            known = {job.contact_url.lower(): peer for job, peer in rows if peer}
+            cohort = {}
+            for job, peer in rows:
+                identity = known.get(job.contact_url.lower()) or job.contact_url.lower()
+                if identity in cohort or len(cohort) < 10:
+                    cohort.setdefault(identity, []).append(job.id)
+            actions = {}
+            for job_id, action in db.execute(select(Feedback.job_id, Feedback.action)
+                                              .where(Feedback.created_at >= start)):
+                actions.setdefault(job_id, set()).add(action)
+            stages = [set().union(*(actions.get(i, set()) for i in ids)) for ids in cohort.values()]
+            return (len(stages), sum(bool(s & {"negotiating", "estimate", "won", "paid"}) for s in stages),
+                    sum("estimate" in s for s in stages), sum("paid" in s for s in stages))
 
     def followed_jobs(self, limit: int = 20) -> list[Job]:
         with self.factory() as db:
@@ -632,6 +711,22 @@ class Repository:
                                                  .order_by(JobSource.job_id, JobSource.message_id)):
                 first_source.setdefault(job_id, channel_id)
             jobs = {job.id: job for job in db.scalars(select(Job))}
+            contacts = {channel.id: set() for channel in channels}
+            conversations = {channel.id: set() for channel in channels}
+            for job in jobs.values():
+                source_id = first_source.get(job.id)
+                if (source_id in contacts and job.contact_status == "direct_free" and job.contact_url
+                        and job.created_at.replace(tzinfo=timezone.utc) >= since):
+                    contacts[source_id].add(job.contact_url.lower())
+            for job_id, in db.execute(select(Feedback.job_id).where(Feedback.created_at >= since,
+                    Feedback.action.in_(("negotiating", "estimate", "won", "paid")))):
+                source_id = first_source.get(job_id)
+                job = jobs[job_id]
+                if source_id in conversations and job.contact_status == "direct_free" and job.contact_url:
+                    conversations[source_id].add(job.contact_url.lower())
+            for key in report:
+                report[key]["contacts"] = len(contacts[key])
+                report[key]["conversations"] = len(conversations[key])
             for job_id, in db.execute(select(Notification.job_id).where(
                     Notification.kind == "instant", Notification.sent_at >= since)):
                 channel_id = first_source.get(job_id)

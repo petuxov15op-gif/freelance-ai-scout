@@ -11,10 +11,10 @@ from aiogram import Bot
 from telethon import types
 from telethon.errors import FloodWaitError, RPCError
 
-from .ai import draft_needs_refresh
+from .ai import ProviderPaused, draft_needs_refresh
 from .core import (announcement_parts, beginner_ai_role, borderline_it_order, clear_direct_it_request, contact_options, employment_type, explicit_ai_coding, explicit_it_task, high_risk_role,
                    kwork_excluded, kwork_project_url, office_required,
-                   likely_job, mentions_platform, ongoing_role, potential_job, similar)
+                   likely_job, offline_draft, sales_focus, synthetic_contact, mentions_platform, ongoing_role, potential_job, similar)
 from .models import Channel, Message
 from .outreach import OutreachService
 from .repository import Repository
@@ -28,6 +28,8 @@ JOB_STATUS_LABELS = {
     "applied": "📨 Откликнулся",
     "won": "🏆 Получил заказ",
     "replied": "💬 Заказчик ответил",
+    "estimate": "🧮 Запросили оценку",
+    "paid": "💵 Оплатили",
     "negotiating": "🤝 Обсуждаем условия",
     "rejected": "🚫 Отказ",
     "no_reply": "⌛ Не ответили",
@@ -38,17 +40,16 @@ EMPLOYMENT_LABELS = {"one_time_project": "Разовый заказ", "recurring
 CONTACT_LABELS = {"direct_free": "Бесплатный", "platform_free": "Бесплатный",
                   "paid": "Платный", "unknown": "Не подтверждено", "none": "Не подтверждено"}
 PRIORITY_CHANNEL = "program_job"
-FALLBACK_DRAFT = "Здравствуйте! Пришлите, пожалуйста, материалы по задаче. Посмотрю и скажу, сколько займёт работа."
 
 DISCOVERY_QUERIES = (
     "заказ сделать сайт", "заказ на лендинг", "фриланс разработка сайта",
     "нужен бот на заказ", "заказ на Telegram бота", "разовый заказ Python",
-    "доработать сайт заказ", "верстка сайта заказ", "заказ на автоматизацию",
+    "сломалась форма на сайте", "настроить передачу заявок в CRM", "починить сайт на Тильде", "доработать сайт заказ", "верстка сайта заказ", "заказ на автоматизацию",
     "интеграция API заказ", "нужен скрипт фриланс", "заказы программистам",
 )
 DISCOVERY_GROUPS = {
     "development": DISCOVERY_QUERIES,
-    "telegram_automation": ("заказ на Telegram бота", "автоматизировать заявки заказ",
+    "telegram_automation": ("заказ на Telegram бота", "нужен бот для заявок", "перенос заявок из Telegram в таблицу", "автоматизировать заявки заказ",
                             "интеграция CRM фриланс", "автоматизация таблиц заказ"),
     "project_work": ("нужен подрядчик на сайт", "разовый IT заказ",
                      "фриланс веб разработка", "проектная разработка Codex"),
@@ -107,6 +108,7 @@ class ScoutService:
         self.outreach = OutreachService(repo, source, bot, owner_id, portfolio_urls)
         self.monitor_lock = asyncio.Lock()
         self.discovery_lock = asyncio.Lock()
+        self._sending_outage_notice = False
         self.last_monitor_started: datetime | None = None
         self.last_monitor_finished: datetime | None = None
         self.last_monitor_errors: list[str] = []
@@ -137,6 +139,72 @@ class ScoutService:
             return False
         links = (message.metadata_json or {}).get("outbound_links")
         return bool(kwork_project_url(links) or re.search(r"\bkwork(?:\.ru)?\b|кворк", message.text, re.I))
+
+    def lead_queue(self, kind: str):
+        matches = {}
+        for job, message, channel in self.repo.open_leads():
+            if job.id in matches or self.source_paused(channel):
+                continue
+            if kind == "direct":
+                if job.contact_status != "direct_free" or not job.contact_url or synthetic_contact(message.text):
+                    continue
+            elif job.contact_status == "direct_free" or not (
+                    job.contact_method == "Форма" and job.contact_url or self.kwork_post(channel, message)
+                    or job.contact_status in {"paid", "platform_free"} and job.contact_url):
+                continue
+            matches[job.id] = (job, sales_focus(message.text))
+        return sorted(matches.values(), key=lambda item: item[1], reverse=True)
+
+    def unreviewed_leads(self, kind=None, channel_id=None, since=None):
+        rows = []
+        for message, channel in self.repo.pending_review_rows(channel_id, since):
+            if (self.source_paused(channel) or not message.link or not potential_job(message.text)
+                    or not (explicit_it_task(message.text) or borderline_it_order(message.text))
+                    or high_risk_role(message.text) or office_required(message.text)
+                    or (ongoing_role(message.text) and not explicit_ai_coding(message.text))):
+                continue
+            meta = message.metadata_json or {}
+            contact = contact_options(message.text, meta.get("outbound_links"), channel.username, meta.get("author_username"))
+            direct = contact["status"] == "direct_free" and not synthetic_contact(message.text)
+            platform = self.kwork_post(channel, message) or (contact["method"] == "Форма" and contact["url"])
+            if kind is None or (kind == "direct" and direct) or (kind == "platformjobs" and platform and not direct):
+                rows.append(message)
+        return rows
+
+    def open_unreviewed(self, message_id: int):
+        message = self.repo.source_message(message_id)
+        if not message:
+            return None
+        channel = self.repo.get_channel(message.channel_id)
+        if channel.status != "approved" or self.source_paused(channel):
+            return None
+        if message.status != "pending":
+            return self.repo.matching_job(message) if message.status == "linked" else None
+        job, _ = self.repo.attach_job(message)
+        if not self.repo.analysis(job.id):
+            meta = message.metadata_json or {}
+            contact = contact_options(message.text, meta.get("outbound_links"), channel.username, meta.get("author_username"))
+            self.repo.set_job_details(job.id, employment_type(message.text), contact)
+        if not self.repo.analysis(job.id, "draft_saved"):
+            self.repo.save_analysis(job.id, "draft_saved", "owner", {"draft": offline_draft(message.text), "offline_draft": True})
+        return job
+
+    async def provider_paused(self) -> bool:
+        retry = self.repo.setting("ai_retry_at")
+        if not retry or datetime.fromisoformat(retry) <= datetime.now(timezone.utc):
+            return False
+        if not self.repo.setting("ai_outage_notified") and not self._sending_outage_notice:
+            self._sending_outage_notice = True
+            try:
+                reason = self.repo.setting("ai_pause_reason", "ИИ вернул HTTP 409.")
+                await self.bot.send_message(self.owner_id, reason + " Чтение Telegram продолжается. "
+                                           "Открой Заказы → Без разбора ИИ. Повтор через 15 минут.")
+                self.repo.set_setting("ai_outage_notified", "true")
+            except Exception:
+                log.exception("Не удалось сообщить владельцу о паузе ИИ")
+            finally:
+                self._sending_outage_notice = False
+        return True
 
     async def set_platforms_enabled(self, enabled: bool) -> None:
         if enabled and not self.platforms_enabled():
@@ -262,6 +330,8 @@ class ScoutService:
                 await flush_batch(all_items=True)
                 return status, suggested, errors, retry_at
 
+            if await self.provider_paused():
+                return await finish("wait", datetime.fromisoformat(self.repo.setting("ai_retry_at")))
             retry = self.repo.setting("discovery_retry_at")
             if retry and datetime.fromisoformat(retry) > now:
                 return await finish("wait", datetime.fromisoformat(retry))
@@ -270,8 +340,15 @@ class ScoutService:
             current_phrases = {phrase for group in enabled_groups for phrase in DISCOVERY_GROUPS[group]}
             query_rows = [row for row in self.repo.search_queries(enabled_groups) if row.phrase in current_phrases]
             # Alternate the existing and vibe-work tracks while keeping all enabled phrases eligible.
+            direct_yield = {}
+            for row in self.repo.channel_report():
+                candidate = self.repo.get_candidate(row["channel"].id)
+                if candidate and candidate.query:
+                    direct_yield[candidate.query] = (direct_yield.get(candidate.query, 0)
+                                                     + row["contacts"] + 4 * row["conversations"])
+
             def ranked_phrases(rows):
-                ranked = sorted(rows, key=lambda row: (row.new_sources + row.suitable_jobs * 2 + row.applications * 3 + row.replies * 4) / (row.searches + 1), reverse=True)
+                ranked = sorted(rows, key=lambda row: (row.new_sources + row.suitable_jobs * 2 + row.applications * 3 + direct_yield.get(row.phrase, 0) * 4) / (row.searches + 1), reverse=True)
                 explored = sorted(rows, key=lambda row: row.searches)
                 result = []
                 for position in range(len(rows)):
@@ -415,6 +492,9 @@ class ScoutService:
                         self.repo.set_setting("discovery_retry_at", wait_until.isoformat())
                         log.warning("Telegram ограничил проверку чатов на %s секунд", exc.seconds)
                         return await finish("wait", wait_until)
+                    except ProviderPaused:
+                        await self.provider_paused()
+                        return await finish("wait", datetime.fromisoformat(self.repo.setting("ai_retry_at")))
                     except Exception:
                         errors += 1
                         log.exception("Проверка найденного чата @%s не удалась", entity.username)
@@ -428,7 +508,7 @@ class ScoutService:
         channel = row["channel"]
         if (channel.username or "").lower() == PRIORITY_CHANNEL:
             return .5
-        if self.outreach.enabled() or self.kwork_source(channel) or row["positive_30d"] or row["saved"]:
+        if self.outreach.enabled() or row.get("contacts") or self.kwork_source(channel) or row["positive_30d"] or row["saved"]:
             return 2
         if row["alerts"] > row["rejected"]:
             return 5
@@ -568,6 +648,17 @@ class ScoutService:
 
     async def process_pending(self, limit: int | None = 500, channel_id: int | None = None) -> None:
         self.repo.recover_stale_notifications()
+        if await self.provider_paused():
+            since = datetime.now(timezone.utc) - timedelta(minutes=30)
+            for message in self.unreviewed_leads("direct", channel_id, since):
+                if sales_focus(message.text) and likely_job(message.text):
+                    job = self.open_unreviewed(message.id)
+                    if job and job.status in {"new", "interesting"} and not job.applied_at:
+                        try:
+                            await self.notify_job(job.id, "instant")
+                        except Exception:
+                            log.exception("Не удалось показать заказ %s для ручной проверки", job.id)
+            return
         pending = deque(self.repo.pending_messages(limit=limit, channel_id=channel_id))
         while pending:
             message = pending.popleft()
@@ -631,7 +722,7 @@ class ScoutService:
                     self.repo.mark_message(message.id, "linked")
                     continue
                 auto_reply = self.outreach.target(channel, message, contact)
-                prepare_draft = auto_reply or (priority and contact["status"] in {"direct_free", "platform_free"})
+                prepare_draft = auto_reply or (contact["status"] == "direct_free" and sales_focus(message.text)) or (priority and contact["status"] in {"direct_free", "platform_free"})
                 if prepare_draft:
                     deep, draft = await asyncio.gather(self.ai.ask("deep", message.text),
                                                        self.ai.ask("draft", message.text), return_exceptions=True)
@@ -640,11 +731,13 @@ class ScoutService:
                 else:
                     deep, draft = await self.ai.ask("deep", message.text), None
                 self.repo.save_analysis(job.id, "deep", self.ai.model, deep)
-                if prepare_draft and isinstance(draft, dict) and isinstance(draft.get("draft"), str) and draft["draft"].strip():
-                    self.repo.save_analysis(job.id, "draft_saved", "owner", draft)
-                elif priority and prepare_draft:
-                    log.warning("Отклик для заказа %s не подготовлен ИИ; используем короткий запасной вариант", job.id)
-                    self.repo.save_analysis(job.id, "draft_saved", "owner", {"draft": FALLBACK_DRAFT})
+                existing_draft = self.repo.analysis(job.id, "draft_saved")
+                if prepare_draft and (not existing_draft or existing_draft.result.get("offline_draft")):
+                    if isinstance(draft, dict) and isinstance(draft.get("draft"), str) and draft["draft"].strip():
+                        self.repo.save_analysis(job.id, "draft_saved", "owner", draft)
+                    elif not existing_draft:
+                        self.repo.save_analysis(job.id, "draft_saved", "owner",
+                                                {"draft": offline_draft(message.text), "offline_draft": True})
                 self.repo.set_job_details(job.id, employment, contact)
                 if auto_reply and not isinstance(draft, Exception):
                     await self.outreach.apply(job.id, channel, message, contact, draft)
@@ -654,6 +747,9 @@ class ScoutService:
                 if not (auto_reply and isinstance(draft, Exception)):
                     self.repo.mark_message(message.id, "linked")
                 await self.notify_job(job.id, "instant")
+            except ProviderPaused:
+                await self.provider_paused()
+                break
             except Exception as exc:
                 self.last_monitor_errors.append(f"Обработка объявления: {type(exc).__name__}")
                 log.exception("Обработка объявления %s прервана; повторим позже", message.id)
@@ -698,8 +794,8 @@ class ScoutService:
         if not self.repo.claim_notification(job_id, kind):
             return
         try:
-            saved = self.repo.analysis(job_id, "draft_saved") if (channel.username or "").lower() == PRIORITY_CHANNEL else None
-            quick_draft = saved.result.get("draft") if saved and not draft_needs_refresh(saved.result) else None
+            saved = self.repo.analysis(job_id, "draft_saved")
+            quick_draft = saved.result.get("draft") if saved and (saved.result.get("offline_draft") or not draft_needs_refresh(saved.result)) else None
             link, channel_link, kwork_link = source_links(self.repo, job_id)
             sent = await self.bot.send_message(
                 self.owner_id, card_text(self.repo, job_id, quick_draft=quick_draft), parse_mode="HTML", link_preview_options=NO_PREVIEW,

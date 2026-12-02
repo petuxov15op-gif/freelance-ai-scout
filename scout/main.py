@@ -71,6 +71,11 @@ async def run() -> None:
                 updated_channels.add(channel.id)
                 priority_wakeup.set()
 
+    async def on_owner_message(event) -> None:
+        if event.is_private and isinstance(event.message.peer_id, types.PeerUser):
+            repo.handle_replies(event.message.peer_id.user_id, event.message.id)
+
+    source.client.add_event_handler(on_owner_message, events.NewMessage(outgoing=True))
     source.client.add_event_handler(on_channel_update, events.NewMessage(incoming=True))
     source.client.add_event_handler(service.outreach.on_reply, events.NewMessage(incoming=True))
 

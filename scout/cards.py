@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import timezone
+from datetime import datetime, timezone
 from html import escape
 from zoneinfo import ZoneInfo
 
@@ -10,8 +10,9 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import BufferedInputFile, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 
 from .ai import draft_needs_refresh
-from .core import kwork_project_url, permanent_role, synthetic_contact
-from .service import CONTACT_LABELS, EMPLOYMENT_LABELS, FALLBACK_DRAFT, JOB_STATUS_LABELS, PRIORITY_CHANNEL
+from .portfolio import relevant_cases
+from .core import kwork_project_url, offline_draft, permanent_role, review_conditions, synthetic_contact
+from .service import CONTACT_LABELS, EMPLOYMENT_LABELS, JOB_STATUS_LABELS, PRIORITY_CHANNEL
 
 log = logging.getLogger(__name__)
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
@@ -34,7 +35,7 @@ def source_links(repo, job_id):
 
 
 def card_keyboard(job_id, link=None, status="new", following=False, view="home", quick_draft=None,
-                  channel_link=None, kwork_link=None):
+                  channel_link=None, kwork_link=None, can_review=False):
     def button(text, action):
         return InlineKeyboardButton(text=text, callback_data=f"card:{action}:{job_id}")
 
@@ -51,6 +52,8 @@ def card_keyboard(job_id, link=None, status="new", following=False, view="home",
         rows = [[button("📋 Показать для копирования", "copy_draft")],
                 [InlineKeyboardButton(text="✏️ Изменить отклик", callback_data=f"field:draft:{job_id}")],
                 [button("🔄 Новый вариант", "redraft")], back]
+        if can_review:
+            rows.insert(0, [button("✉️ Проверить перед отправкой", "review")])
     elif view == "copy":
         rows = [[InlineKeyboardButton(text="← К отклику", callback_data=f"draft:{job_id}")]]
     elif view == "input":
@@ -89,7 +92,8 @@ def card_text(repo, job_id, view="home", notice="", sample=False, quick_draft=No
     source = repo.job_message(job_id)
     role = job.employment_type in {"part_time_role", "full_time_role"} or bool(source and permanent_role(source.text))
     heading = "🧪 Тест карточки · сохранённый заказ" if sample else "📋 Вакансия" if role else "📋 Заказ"
-    parts = [f"{heading} #{job.id}", f"<b>{safe(data.get('title') or job.title or 'Без названия', 180)}</b>"]
+    title = data.get("title") or job.title or ((source.text.splitlines() or ["Заказ"])[0] if source else "Заказ")
+    parts = [f"{heading} #{job.id}", f"<b>{safe(title, 180)}</b>"]
     channel = repo.job_channel(job_id)
     _, _, kwork_link = source_links(repo, job_id)
     if kwork_link and source:
@@ -98,6 +102,8 @@ def card_text(repo, job_id, view="home", notice="", sample=False, quick_draft=No
                      f"{published.astimezone(ZoneInfo('Asia/Yekaterinburg')):%d.%m.%Y %H:%M} Екб")
     if channel and (channel.username or "").lower() == PRIORITY_CHANNEL and source and synthetic_contact(source.text):
         parts.append("⚠️ Контакт похож на шаблонные объявления этого канала. Подлинность заказа не проверена — уточни детали перед откликом.")
+    if not analysis:
+        parts.append("🕓 ИИ ещё не проверил заказ. " + safe(source.text if source else "", 350))
     requirements = data.get("requirements") or []
     if requirements:
         parts.append(safe(" · ".join(requirements[:4]), 350))
@@ -107,19 +113,26 @@ def card_text(repo, job_id, view="home", notice="", sample=False, quick_draft=No
                         if currency.lower() in {"₽", "руб", "rub"} else currency.lower() in budget.lower())
     if data.get("budget") and currency and not currency_present:
         budget += " " + currency
-    parts.append(f"💰 <b>{safe(budget, 80)}</b>   ·   ⏱ {safe(data.get('deadline') or 'срок не указан', 70)}\n"
-                 f"⭐ <b>{job.score if job.score is not None else '—'}/100</b> · ИИ-рейтинг")
+    if analysis:
+        parts.append(f"💰 <b>{safe(budget, 80)}</b>   ·   ⏱ {safe(data.get('deadline') or 'срок не указан', 70)}\n"
+                     f"⭐ <b>{job.score}/100</b> · ИИ-рейтинг")
     parts.append("Занятость: " + EMPLOYMENT_LABELS.get(job.employment_type, job.employment_type))
     parts.append(f"{'👀 Отслеживается' if job.saved else 'Не отслеживается'}\n"
                  f"{JOB_STATUS_LABELS.get(job.status, '🆕 Новый')}\n"
                  f"Отклик: {CONTACT_LABELS.get(job.contact_status, 'Не подтверждено')}")
     if view == "home":
+        if source:
+            parts.extend(safe(flag) for flag in review_conditions(source.text))
+            for case in relevant_cases(source.text).values():
+                parts.append("Пример по теме: " + safe(case["url"], 200))
         if job.contact_url and job.contact_status in {"direct_free", "platform_free"}:
             parts.append(f"Контакт: {safe(job.contact_url, 250)}")
-        elif role and job.contact_url and job.contact_status == "unknown":
+        elif job.contact_url and job.contact_method == "Форма":
             parts.append(f"Форма отклика (условия не подтверждены): {safe(job.contact_url, 250)}")
         if quick_draft:
-            parts.append("<b>Готовый отклик</b>\n" + safe(quick_draft, 500))
+            saved = repo.analysis(job_id, "draft_saved")
+            label = "Запасной текст для проверки" if saved and saved.result.get("offline_draft") else "Готовый отклик"
+            parts.append(f"<b>{label}</b>\n" + safe(quick_draft, 500))
         if job.amount:
             parts.append(f"<b>Моя цена:</b> {safe(job.amount, 100)}")
         if job.note:
@@ -137,7 +150,8 @@ def card_text(repo, job_id, view="home", notice="", sample=False, quick_draft=No
         parts.append("<b>Черновик отклика</b>\n" + safe(text, 2100))
         if len(text) > 2100:
             parts.append("<i>Показаны первые 2100 символов сохранённого черновика.</i>")
-        parts.append("<i>Черновик сохраняется у тебя. Заказчику автоматически не отправляется.</i>")
+        if draft and draft.result.get("offline_draft"):
+            parts.append("<i>Запасной текст по типу задачи. Проверь его перед отправкой.</i>")
     elif view == "notes":
         parts.append(f"<b>Моя цена:</b> {safe(job.amount or 'не указана', 100)}\n"
                      f"<b>Заметка:</b> {safe(job.note or 'нет заметки', 1000)}")
@@ -162,15 +176,16 @@ class OrderCards:
     async def show(self, message, job_id, view="home", notice=""):
         job = self.repo.job(job_id)
         sample = (getattr(message, "text", "") or "").startswith("🧪")
-        channel = self.repo.job_channel(job_id)
-        saved = self.repo.analysis(job_id, "draft_saved") if channel and (channel.username or "").lower() == PRIORITY_CHANNEL else None
+        saved = self.repo.analysis(job_id, "draft_saved")
         quick_draft = saved.result.get("draft") if saved and not draft_needs_refresh(saved.result) else None
         try:
             link, channel_link, kwork_link = source_links(self.repo, job_id)
             await message.edit_text(card_text(self.repo, job_id, view, notice, sample, quick_draft), parse_mode="HTML",
                                     link_preview_options=NO_PREVIEW,
                                     reply_markup=card_keyboard(job_id, link, job.status, job.saved,
-                                                               view, quick_draft, channel_link, kwork_link))
+                                                               view, quick_draft, channel_link, kwork_link,
+                                                               view == "draft" and hasattr(self.service, "outreach")
+                                                               and bool(self.service.outreach.manual_preview(job_id))))
         except TelegramBadRequest as exc:
             if "message is not modified" not in str(exc).lower():
                 raise
@@ -227,6 +242,21 @@ class OrderCards:
             notice = "✓ Заказ в разделе «Отслеживаемые»" if action == "follow" else "Отслеживание выключено"
         elif kind == "card" and action == "cancel":
             notice = "Ввод отменён"
+        elif kind == "card" and action == "review":
+            preview = self.service.outreach.manual_preview(job_id)
+            if not preview:
+                await callback.answer("Нет однозначного адресата или заказ уже обработан.", show_alert=True)
+                return
+            source, username, text, token = preview
+            notes = "\n".join(review_conditions(source.text))
+            await callback.answer()
+            await callback.message.edit_text(
+                f"Отправить @{username} с твоего аккаунта?\n{notes}\n\n{text}",
+                link_preview_options=NO_PREVIEW,
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="Подтвердить и отправить", callback_data=f"send:{job_id}:{token}")],
+                    [InlineKeyboardButton(text="К черновику", callback_data=f"draft:{job_id}")]]))
+            return
         elif kind == "card" and action == "copy_draft":
             saved = self.repo.analysis(job_id, "draft_saved")
             draft = saved.result.get("draft", "") if saved else ""
@@ -264,7 +294,10 @@ class OrderCards:
                     await callback.answer("Уже готовлю. Результат появится в этой карточке.")
                 return
             cached = self.repo.analysis(job_id, "draft_saved" if view == "draft" else "plan_card")
-            if cached and action != "redraft" and (view != "draft" or not draft_needs_refresh(cached.result)):
+            cooldown = self.repo.setting("ai_retry_at")
+            offline = cooldown and datetime.fromisoformat(cooldown) > datetime.now(timezone.utc)
+            if cached and action != "redraft" and (view != "draft" or not draft_needs_refresh(cached.result)
+                                                   or (offline and cached.result.get("offline_draft"))):
                 await callback.answer()
                 await self.show(callback.message, job_id, view)
                 return
@@ -294,8 +327,8 @@ class OrderCards:
                     else:
                         fallback = ("Здравствуйте! Расскажите, пожалуйста, с какой задачи начнётся работа и как проходит отбор."
                                     if (job.employment_type in {"part_time_role", "full_time_role"}
-                                        or permanent_role(self.repo.job_original(job_id) or "")) else FALLBACK_DRAFT)
-                        self.repo.save_analysis(job_id, "draft_saved", "owner", {"draft": fallback})
+                                        or permanent_role(self.repo.job_original(job_id) or "")) else offline_draft(self.repo.job_original(job_id) or ""))
+                        self.repo.save_analysis(job_id, "draft_saved", "owner", {"draft": fallback, "offline_draft": True})
                         notice = "ИИ сейчас недоступен. Проверь запасной текст перед отправкой."
                     await self.show(callback.message, job_id, "draft", notice)
                 else:

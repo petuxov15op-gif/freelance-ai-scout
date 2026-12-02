@@ -6,7 +6,7 @@
   const tg = window.Telegram?.WebApp;
   const auth = tg?.initData || '';
   const periods = { day: ['за 24 часа', '24 часа назад'], week: ['за 7 дней', '7 дней назад'], month: ['за 30 дней', '30 дней назад'] };
-  const labels = { new: 'Новый', interesting: 'Интересно', irrelevant: 'Не подходит', applied: 'Откликнулся', replied: 'Заказчик ответил', negotiating: 'Обсуждаем', won: 'Получил заказ', rejected: 'Отказ', no_reply: 'Не ответили' };
+  const labels = { new: 'Новый', interesting: 'Интересно', irrelevant: 'Не подходит', applied: 'Откликнулся', replied: 'Заказчик ответил', negotiating: 'Обсуждаем', estimate: 'Запросили оценку', paid: 'Оплатили', won: 'Получил заказ', rejected: 'Отказ', no_reply: 'Не ответили' };
   const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   let state, period = 'day', activeDraftId = null, timer, loadVersion = 0;
 

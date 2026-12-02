@@ -320,3 +320,42 @@ def calculate_score(factors: dict) -> int:
     if any(type(factors[k]) not in (int, float) or not 0 <= factors[k] <= 100 for k in WEIGHTS):
         raise ValueError("Факторы должны быть числами от 0 до 100")
     return round(sum(factors[k] * weight for k, weight in WEIGHTS.items()))
+
+
+def review_conditions(text: str) -> list[str]:
+    """First-contact requirements that need the owner's own answer."""
+    flags = []
+    if re.search(r"(?:укаж|указ|пришл|напиш|напис|назов|предлож|отправ|жду|пиши).{0,70}(?:цен[уаой]|стоимост|расценк|сколько стоит)|(?:с ценой|со стоимостью|поч[её]м возьм|сколько (?:будет )?стоит)", text, re.I):
+        flags.append("Заказчик просит цену. Впиши свою оценку или уточни, от чего она зависит.")
+    if re.search(r"\b(?i:только)\s+(?:(?:из|в|для жителей)\s+)?[А-ЯЁ][а-яё-]+\b", text) or re.search(
+            r"\b(?:только из|только для жителей|только местные|из какого (?:вы )?города|только (?:москва|бишкек|спб|екатеринбург))\b", text, re.I):
+        flags.append("Есть условие по городу. Проверь, подходит ли оно тебе.")
+    if re.search(r"(?:пришл|жду|покаж|укаж|нужн|отправ).{0,50}(?:портфолио|пример\w* работ|кейс)", text, re.I):
+        flags.append("Просят пример работы. Подбери реальный кейс по теме.")
+    return flags
+
+
+def sales_focus(text: str) -> bool:
+    return bool(re.search(r"\b(?:бот(?:а|у|ы|ов|ом)?|автоматизац\w*|автоматизир\w*|интеграц\w*|crm)\b", text, re.I)
+                or (re.search(r"сайт|лендинг|тильд|wordpress|форм[ау]|в[её]рстк", text, re.I)
+                    and re.search(r"исправ|почин|доработ|сломал|сбой|перестал|не работа|съех|поехал|пропал|отвал", text, re.I)))
+
+
+def offline_draft(text: str) -> str:
+    """Owner-reviewed first message when the language model is unavailable."""
+    value = text.casefold()
+    if permanent_role(text) or employment_type(text) == "part_time_role":
+        return "Здравствуйте! Подскажите, с какой задачи начнётся работа и как проходит отбор?"
+    if re.search(r"каталог|карточк", value) and re.search(r"товар|прайс", value):
+        return "Добрый день! Можно посмотреть пару товаров в том виде, в каком у вас сейчас хранятся описания и фото?"
+    if re.search(r"форм[ау]|квиз", value) and re.search(r"не (?:уход|доход|работ)|слом|отвал|пропад|теря|через раз", value):
+        return "Здравствуйте! Пришлите ссылку на страницу с формой. Посмотрю, что происходит при отправке заявки."
+    if re.search(r"лендинг|сайт|в[её]рстк", value) and re.search(r"мобил|телефон", value):
+        return "Добрый день! Можно ссылку на страницу, которая плохо открывается с телефона? Посмотрю, где съезжает вёрстка." if sales_focus(text) else "Добрый день! Есть пример страницы, которая вам нравится на телефоне?"
+    if re.search(r"автоматизац|автоматизир|интеграц|crm", value):
+        return "Здравствуйте! Можете показать на одном примере, как сейчас проходит заявка от начала до конца?"
+    if re.search(r"\bбот", value):
+        return "Здравствуйте! Что человек должен получить от бота за первое обращение?"
+    if re.search(r"лендинг|сайт", value):
+        return "Добрый день! По каким материалам можно оценить объём страницы?"
+    return "Здравствуйте! Можно посмотреть пример того, что должно получиться?"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -10,9 +11,9 @@ from aiogram.types import LinkPreviewOptions
 from telethon.errors import PeerFloodError, RPCError
 
 from .ai import draft_problem
-from .core import synthetic_contact
+from .core import contact_options, review_conditions, synthetic_contact
 from .models import utcnow
-from .portfolio import CASES
+from .portfolio import CASES, relevant_cases
 from .repository import OUTREACH_UNCONFIRMED
 from .telegram import USERNAME
 
@@ -38,9 +39,11 @@ def outreach_username(message, channel, contact: dict) -> str | None:
         return None
     metadata = message.metadata_json or {}
     names = set()
+    previous = ""
     for line in message.text.splitlines():
-        if INVITATION.search(line):
+        if INVITATION.search(line) or (INVITATION.search(previous) and HANDLE.fullmatch(line.strip())):
             names.update(name.lower() for name in HANDLE.findall(line))
+        previous = line.strip()
     for link in metadata.get("outbound_links", ()):
         if INVITATION.search(link.get("label", "")):
             name = USERNAME.fullmatch(link.get("url", ""))
@@ -51,13 +54,14 @@ def outreach_username(message, channel, contact: dict) -> str | None:
         if author:
             names.add(author.lower())
     names.discard((channel.username or "").lower())
-    return next(iter(names)) if len(names) == 1 else None
+    name = next(iter(names)) if len(names) == 1 else None
+    return name if name and not name.endswith("bot") else None
 
 
 class OutreachService:
     def __init__(self, repo, source, bot, owner_id: int, portfolio_urls: tuple[str, ...]):
         self.repo, self.source, self.bot, self.owner_id = repo, source, bot, owner_id
-        self.portfolio_urls = portfolio_urls or tuple(case["url"] for case in CASES.values())
+        self.portfolio_urls = portfolio_urls
         self.lock = asyncio.Lock()
         self.notification_lock = asyncio.Lock()
 
@@ -73,7 +77,7 @@ class OutreachService:
         if not enabled_at or channel.status != "approved":
             return None
         cutoff = max(datetime.fromisoformat(enabled_at), utcnow() - timedelta(minutes=30))
-        if utc(message.published_at) < cutoff:
+        if utc(message.published_at) < cutoff or review_conditions(message.text):
             return None
         return outreach_username(message, channel, contact)
 
@@ -86,35 +90,72 @@ class OutreachService:
             raw = raw.removesuffix("\n" + case["reply_line"] + " " + case["url"]).strip()
         if UNAPPROVED_LINK.search(raw) or draft_problem(raw, message.text):
             return
-        text = raw + "\n\nПортфолио\n" + "\n".join(self.portfolio_urls)
+        text = raw
+        case = relevant_cases(message.text).get(draft.get("case_id"))
+        if case and (not self.portfolio_urls or case["url"] in self.portfolio_urls):
+            text += "\n" + case["reply_line"] + " " + case["url"]
         async with self.lock:
             username = self.target(channel, message, contact)
-            if not username or not self.repo.start_outreach(job_id, message.id, username, text):
-                return
-            peer_id = None
-            try:
-                recipient = await asyncio.wait_for(self.source.outreach_recipient(username), timeout=15)
-                if not self.enabled() or self.repo.setting("monitoring_paused") == "true":
-                    self.repo.finish_outreach(job_id, None, problem="Отправка на паузе")
-                    return
-                if not self.repo.reserve_outreach_recipient(job_id, recipient.id):
-                    log.info("Повторный автоотклик по заказу %s пропущен", job_id)
-                    return
-                peer_id = recipient.id
-                sent = await asyncio.wait_for(self.source.send_outreach(recipient, text), timeout=20)
-            except (RPCError, ValueError) as exc:
-                problem = "Telegram отклонил отправку" if peer_id else "Контакт недоступен"
-                self.repo.finish_outreach(job_id, peer_id, problem=problem)
-                log.warning("Автоотклик по заказу %s отклонён: %s", job_id, type(exc).__name__)
-                if isinstance(exc, PeerFloodError):
-                    self.set_enabled(False)
-                    await self.bot.send_message(self.owner_id, "Telegram ограничил отправку. Автоотклики на паузе.")
-            except Exception as exc:
-                problem = OUTREACH_UNCONFIRMED if peer_id else "Контакт временно недоступен"
-                self.repo.finish_outreach(job_id, peer_id, problem=problem)
-                log.warning("Автоотклик по заказу %s: %s", job_id, type(exc).__name__)
-            else:
-                self.repo.finish_outreach(job_id, peer_id, sent.id, sent.date)
+            if username:
+                await self._send(job_id, message.id, username, text, automatic=True)
+
+    def manual_preview(self, job_id: int):
+        job = self.repo.job(job_id)
+        saved = self.repo.analysis(job_id, "draft_saved")
+        if (not job or job.applied_at or job.status not in {"new", "interesting"}
+                or self.repo.has_outreach(job_id) or not saved):
+            return None
+        text = saved.result.get("draft", "").strip()
+        if not text or len(text) > 1800:
+            return None
+        for message, channel in self.repo.job_sources(job_id):
+            meta = message.metadata_json or {}
+            contact = contact_options(message.text, meta.get("outbound_links"), channel.username, meta.get("author_username"))
+            username = outreach_username(message, channel, contact)
+            if channel.status == "approved" and username and contact["status"] == "direct_free":
+                token = hashlib.sha256(f"{job_id}|{message.id}|{username}|{text}".encode()).hexdigest()[:16]
+                return message, username, text, token
+        return None
+
+    async def send_reviewed(self, job_id: int, token: str) -> str:
+        async with self.lock:
+            preview = self.manual_preview(job_id)
+            if not preview or preview[3] != token:
+                return "Отклик изменился или уже обработан. Открой предпросмотр заново."
+            message, username, text, _ = preview
+            return await self._send(job_id, message.id, username, text, automatic=False)
+
+    async def _send(self, job_id: int, source_id: int, username: str, text: str, automatic: bool) -> str:
+        if self.repo.setting("monitoring_paused") == "true":
+            return "Мониторинг на паузе."
+        if not self.repo.start_outreach(job_id, source_id, username, text):
+            return "Этот заказ уже обработан."
+        peer_id = None
+        try:
+            recipient = await asyncio.wait_for(self.source.outreach_recipient(username), timeout=15)
+            if (automatic and not self.enabled()) or self.repo.setting("monitoring_paused") == "true":
+                self.repo.finish_outreach(job_id, None, problem="Отправка на паузе")
+                return "Отправка на паузе"
+            if not self.repo.reserve_outreach_recipient(job_id, recipient.id):
+                log.info("Повторный автоотклик по заказу %s пропущен", job_id)
+                return "Этому получателю уже писали по такой заявке."
+            peer_id = recipient.id
+            sent = await asyncio.wait_for(self.source.send_outreach(recipient, text), timeout=20)
+        except (RPCError, ValueError) as exc:
+            problem = "Telegram отклонил отправку" if peer_id else "Контакт недоступен"
+            self.repo.finish_outreach(job_id, peer_id, problem=problem)
+            log.warning("Автоотклик по заказу %s отклонён: %s", job_id, type(exc).__name__)
+            if isinstance(exc, PeerFloodError):
+                self.set_enabled(False)
+                await self.bot.send_message(self.owner_id, "Telegram ограничил отправку. Автоотклики на паузе.")
+        except Exception as exc:
+            problem = OUTREACH_UNCONFIRMED if peer_id else "Контакт временно недоступен"
+            self.repo.finish_outreach(job_id, peer_id, problem=problem)
+            log.warning("Автоотклик по заказу %s: %s", job_id, type(exc).__name__)
+        else:
+            self.repo.finish_outreach(job_id, peer_id, sent.id, sent.date)
+            return "Telegram подтвердил отправку."
+        return problem
 
     async def on_reply(self, event) -> None:
         if not event.is_private or event.sender_id is None:
@@ -134,7 +175,7 @@ class OutreachService:
             for reply, username, title in self.repo.pending_outreach_replies():
                 await self.bot.send_message(
                     self.owner_id,
-                    f"💬 Ответ на автоотклик от @{username}\n"
+                    f"💬 Входящее по отклику от @{username}\n"
                     f"Заказ #{reply.job_id} · {title or 'Без названия'}\n"
                     f"https://t.me/{username}\n\n{reply.text}",
                     link_preview_options=NO_PREVIEW,
@@ -149,7 +190,7 @@ class OutreachService:
             return []
         sent = sum(row.sent_at is not None for row, _, _, _ in rows)
         status = "включены" if self.enabled() else "на паузе"
-        heading = (f"✉️ Автоотклики за {start:%d.%m} (Екб)\n"
+        heading = (f"✉️ Отправки через бота за {start:%d.%m} (Екб)\n"
                    f"Отправлено {sent} · ответов получено {replies} · без подтверждения отправки {len(rows) - sent}")
         pages = [heading + f"\nАвтоотклики {status}."]
         for row, title, link, reply_count in rows:

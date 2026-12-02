@@ -418,8 +418,8 @@ async def test_priority_order_has_fallback_reply_when_generation_fails(repo):
     service = ScoutService(repo, FakeSource(), FailingDraftAI(), bot, 1)
     await service.monitor_priority()
     bot.send_message.assert_awaited_once()
-    assert "Готовый отклик" in bot.send_message.await_args.args[1]
-    assert "материалы по задаче" in bot.send_message.await_args.args[1]
+    assert "Запасной текст для проверки" in bot.send_message.await_args.args[1]
+    assert repo.analysis(repo.jobs()[0].id, "draft_saved").result["offline_draft"] is True
 
 
 @pytest.mark.parametrize(("body", "links", "expected"), [
@@ -478,7 +478,7 @@ async def test_auto_application_reply_and_report(repo):
     source.send_outreach.assert_awaited_once()
     sent = source.send_outreach.await_args.args[1]
     assert sent.startswith("Здравствуйте!")
-    assert all(sent.count(case["url"]) == 1 for case in CASES.values())
+    assert all(case["url"] not in sent for case in CASES.values())
     job = next(job for job in repo.jobs() if job.status == "applied")
 
     reply = SimpleNamespace(id=81, date=now + timedelta(seconds=1), raw_text="Вот макет", reply_to_msg_id=80)

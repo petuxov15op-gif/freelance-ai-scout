@@ -11,6 +11,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
                            KeyboardButton, Message, ReplyKeyboardMarkup)
 
+from .core import sales_focus
 from .service import DISCOVERY_GROUPS, EMPLOYMENT_LABELS, JOB_STATUS_LABELS
 from .telegram import parse_public_channel
 from .cards import NO_PREVIEW, OrderCards, card_keyboard
@@ -18,11 +19,15 @@ from .cards import NO_PREVIEW, OrderCards, card_keyboard
 log = logging.getLogger(__name__)
 
 MENU_SECTIONS = {
-    "📋 Заказы": ("latest", "top", "followed"),
+    "📋 Заказы": ("direct", "platformjobs", "waiting", "unreviewed", "latest", "top", "followed"),
     "📡 Каналы": ("sources", "channelstats", "pending", "discover", "insights", "platforms"),
     "📊 Бот": ("status", "check", "today", "stats", "analytics", "outreach", "settings"),
 }
 MENU_LABELS = {
+    "direct": "✉️ Прямые контакты",
+    "platformjobs": "🌐 Заявки на площадках",
+    "waiting": "💬 Ждут моего ответа",
+    "unreviewed": "🕓 Без разбора ИИ",
     "latest": "📋 Последние",
     "top": "⭐ Лучшие",
     "followed": "👀 Отслеживаемые",
@@ -290,7 +295,7 @@ def create_router(service) -> Router:
 
         rows = repo.channel_report()
         rows.sort(key=lambda row: (row["channel"].status != "approved",
-                                   service.channel_interval(row), -row["positive_30d"],
+                                   -row["conversations"], -row["contacts"], service.channel_interval(row), -row["positive_30d"],
                                    -row["alerts"], -row["posts"]))
         total_pages = max(1, (len(rows) + 7) // 8)
         page = min(max(page, 1), total_pages)
@@ -309,6 +314,7 @@ def create_router(service) -> Router:
                          "площадки на паузе" if service.source_paused(channel) else
                          "30 с" if interval == .5 else f"{int(interval)} мин")
             lines.append(f"\n{name} · {frequency}\n"
+                         f"Прямых контактов {row['contacts']} · предметных диалогов {row['conversations']}\n"
                          f"Постов {row['posts']} · карточек {row['alerts']} · не подошло {row['rejected']} · откликов {row['applied']} · "
                          f"ответов {row['replied']} · интересно {row['liked']} · сохранено {row['saved']}\n"
                          f"Последний пост: {local_time(row['last_post'])} · проверен: {local_time(row['checked_at'])} (Екб)")
@@ -548,6 +554,57 @@ def create_router(service) -> Router:
     async def followed(message: Message):
         await job_list(message, repo.followed_jobs(), "Отслеживаемые заказы")
 
+    async def show_queue(message, kind, page=0, edit=False):
+        lines = [MENU_LABELS[kind]]
+        buttons = []
+        size = 6
+        if kind == "waiting":
+            items = repo.awaiting_replies()
+        elif kind == "unreviewed":
+            items = service.unreviewed_leads()
+        else:
+            raw = service.unreviewed_leads(kind)
+            items = [*raw, *service.lead_queue(kind)]
+            items.sort(key=lambda item: (sales_focus(item.text), item.published_at.replace(tzinfo=timezone.utc))
+                       if not isinstance(item, tuple) else (item[1], item[0].created_at.replace(tzinfo=timezone.utc)),
+                       reverse=True)
+        page = min(max(0, page), max(0, (len(items) - 1) // size))
+        if kind == "direct":
+            count, talks, estimates, paid = repo.pilot_results()
+            lines.append(f"Первые 10 разных адресатов: {count}/10. Предметных диалогов {talks}, "
+                         f"запросов оценки {estimates}, оплат {paid}.")
+            lines.append("Вверху боты, автоматизация и ремонт сайтов. Этап сделки отметь в карточке.")
+        if kind == "waiting":
+            lines.append("Входящие по отправкам через бота. Отметь обработанные старые сообщения вручную.")
+        if kind == "unreviewed":
+            lines.append("Публикации с IT-признаками. Можно открыть оригинал, пока ИИ ещё проверяет заказ.")
+        for item in items[page * size:(page + 1) * size]:
+            if kind == "waiting":
+                reply, username, title = item
+                lines.append(f"#{reply.job_id} · {title or 'Заказ'}\n{reply.text[:240]}")
+                buttons.append([InlineKeyboardButton(text=f"Чат @{username}", url=f"https://t.me/{username}"),
+                                InlineKeyboardButton(text="Обработано", callback_data=f"handled:{reply.id}:{page}"),
+                                InlineKeyboardButton(text="Карточка", callback_data=f"card:home:{reply.job_id}")])
+            elif kind == "unreviewed" or not isinstance(item, tuple):
+                buttons.append([InlineKeyboardButton(text="🕓 " + " ".join(item.text.split())[:58],
+                                                     callback_data=f"rawlead:{item.id}")])
+            else:
+                job, focus = item
+                label = ("★ " if focus else "") + f"#{job.id} {job.title or 'Заказ'}"
+                buttons.append([InlineKeyboardButton(text=label[:64], callback_data=f"card:home:{job.id}")])
+        if not items:
+            lines.append("Сейчас здесь пусто.")
+        nav = []
+        if page:
+            nav.append(InlineKeyboardButton(text="← Назад", callback_data=f"queue:{kind}:{page-1}"))
+        if (page + 1) * size < len(items):
+            nav.append(InlineKeyboardButton(text="Дальше →", callback_data=f"queue:{kind}:{page+1}"))
+        if nav:
+            buttons.append(nav)
+        send = message.edit_text if edit else message.answer
+        await send("\n\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None,
+                   link_preview_options=NO_PREVIEW)
+
     async def job_list(message, jobs, title):
         if not jobs:
             await message.answer("Отслеживаемых заказов пока нет. Нажми «Отслеживать заказ» в карточке."
@@ -665,6 +722,9 @@ def create_router(service) -> Router:
         if action == "add":
             await message.answer("Пришлите @имя канала или ссылку t.me. Можно несколько через пробел.")
             return
+        if action in {"direct", "platformjobs", "waiting", "unreviewed"}:
+            await show_queue(message, action)
+            return
         handlers = {"sources": sources, "channelstats": channelstats, "pending": pending, "platforms": platforms,
                     "latest": latest, "top": top, "followed": followed,
                     "status": status, "check": check, "today": today, "discover": discover,
@@ -701,6 +761,28 @@ def create_router(service) -> Router:
     async def callbacks(callback: CallbackQuery):
         parts = (callback.data or "").split(":")
         try:
+            if parts[0] == "queue" and len(parts) == 3 and parts[1] in {"direct", "platformjobs", "waiting", "unreviewed"}:
+                await callback.answer()
+                await show_queue(callback.message, parts[1], int(parts[2]), edit=True)
+                return
+            if parts[0] == "rawlead" and len(parts) == 2:
+                job = service.open_unreviewed(int(parts[1]))
+                if not job:
+                    await callback.answer("Объявление уже проверено или источник на паузе.", show_alert=True)
+                    return
+                await callback.answer()
+                await cards.show(callback.message, job.id)
+                return
+            if parts[0] == "handled" and len(parts) == 3:
+                repo.handle_reply_by_id(int(parts[1]))
+                await callback.answer("Обработано")
+                await show_queue(callback.message, "waiting", int(parts[2]), edit=True)
+                return
+            if parts[0] == "send" and len(parts) == 3:
+                await callback.answer()
+                result = await service.outreach.send_reviewed(int(parts[1]), parts[2])
+                await cards.show(callback.message, int(parts[1]), notice=result)
+                return
             if parts in (["outreach", "on"], ["outreach", "off"]):
                 service.outreach.set_enabled(parts[1] == "on")
                 await callback.answer("Настройка сохранена")
@@ -740,6 +822,9 @@ def create_router(service) -> Router:
             if len(parts) == 2 and parts[0] == "menu" and parts[1] in MENU_LABELS:
                 action = parts[1]
                 await callback.answer()
+                if action in {"direct", "platformjobs", "waiting", "unreviewed"}:
+                    await show_queue(callback.message, action)
+                    return
                 handlers = {"sources": sources, "channelstats": channelstats, "pending": pending, "platforms": platforms, "latest": latest,
                             "top": top, "followed": followed,
                             "status": status, "check": check, "today": today,
