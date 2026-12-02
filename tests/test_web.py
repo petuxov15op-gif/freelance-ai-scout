@@ -138,6 +138,7 @@ async def test_draft_generated_once_then_owner_edits_persist(client, headers, jo
     web_service.ai.ask.assert_awaited_once_with("draft", repo.job_original(job.id))
     assert (await client.put(url, headers=headers, json={"draft": "Моя правка"})).status == 200
     assert (await (await client.post(url, headers=headers)).json())["draft"] == "Моя правка"
+    assert repo.analysis(job.id, "draft_saved").result["edited_before_apply"] is True
     assert (await client.put(url, headers=headers, json={"draft": ""})).status == 400
     assert (await client.post("/api/jobs/9999/draft", headers=headers)).status == 404
 

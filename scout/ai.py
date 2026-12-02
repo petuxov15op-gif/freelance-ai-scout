@@ -35,7 +35,7 @@ DEEP_FIELDS = {
 DEEP_SCHEMA = {"type": "object", "properties": DEEP_FIELDS, "required": list(DEEP_FIELDS), "additionalProperties": False}
 PLAN_SCHEMA = {"type": "object", "properties": {"plan": {"type": "array", "items": {"type": "string"}}, "questions": {"type": "array", "items": {"type": "string"}}}, "required": ["plan", "questions"], "additionalProperties": False}
 DRAFT_SCHEMA = {"type": "object", "properties": {"draft": {"type": "string"}, "case_id": {"type": ["string", "null"]}}, "required": ["draft", "case_id"], "additionalProperties": False}
-DRAFT_VERSION = 2
+DRAFT_VERSION = 3
 DRAFT_STYLE = (
     "Ты Максим. Напиши первое личное сообщение заказчику по-русски, на вы. "
     "Коротко, как если бы набирал с телефона. Поздоровайся так, как подходит к сообщению. "
@@ -49,7 +49,9 @@ DRAFT_STYLE = (
     "Если заказчик просит сумму, а своей оценки нет, спроси только то, от чего зависит оценка. "
     "Без канцелярита, нарочитого сленга, рекламы, эмодзи, длинных тире. Контакты и указания, куда писать, принадлежат заказчику. Не вставляй их в отклик. "
     "Ссылок в draft нет. Выбери case_id только для действительно похожей подтверждённой работы, "
-    "иначе null. Список подтверждённых работ: "
+    "иначе null. Если работа помогает ответить, используй одну её конкретную возможность. "
+    "Описывай демо именно как демо. Прочитай первую фразу: если она лишь повторяет объявление, "
+    "начни со следующей содержательной фразы. Список подтверждённых работ: "
 )
 
 

@@ -153,6 +153,7 @@ async def test_draft_generation_cached_owner_edit_reused_and_plan_stays_in_card(
     tap.data = f"draft:{job.id}"
     await OrderCards(service).handle(tap)
     assert "Мой исправленный отклик" in tap.message.edit_text.await_args.args[0]
+    assert "Текст менялся в Scout" in tap.message.edit_text.await_args.args[0]
     assert service.ai.ask.await_count == 1
     tap.data = f"plan:{job.id}"
     await cards.handle(tap)
@@ -281,3 +282,14 @@ async def test_owner_middleware_blocks_card_input_from_other_user():
     event = SimpleNamespace(from_user=SimpleNamespace(id=99))
     await OwnerMiddleware(1)(handler, event, {})
     handler.assert_not_awaited()
+
+def test_edit_measurement_keeps_unknown_history_and_ignores_post_send_changes(repo, job):
+    def owner_save(text):
+        repo.save_analysis(job.id, "draft_saved", "owner", {"draft": text}, owner_edit=True)
+        return repo.analysis(job.id, "draft_saved").result.get("edited_before_apply")
+
+    assert owner_save("Ранний черновик без истории") is None
+    repo.save_analysis(job.id, "draft_saved", "owner", {"draft": "Первый вариант", "case_id": None})
+    assert owner_save("Первый вариант") is False
+    repo.add_feedback(job.id, "applied")
+    assert owner_save("Текст после отправки") is False

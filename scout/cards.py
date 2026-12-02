@@ -147,6 +147,10 @@ def card_text(repo, job_id, view="home", notice="", sample=False, quick_draft=No
     elif view == "draft":
         draft = repo.analysis(job_id, "draft_saved")
         text = draft.result.get("draft", "") if draft else "Отклик пока не подготовлен."
+        if draft and draft.result.get("edited_before_apply"):
+            parts.append("✏️ Текст менялся в Scout до отметки об отправке.")
+        if job.replied_at:
+            parts.append("💬 Ответ заказчика зафиксирован.")
         parts.append("<b>Черновик отклика</b>\n" + safe(text, 2100))
         if len(text) > 2100:
             parts.append("<i>Показаны первые 2100 символов сохранённого черновика.</i>")
@@ -206,7 +210,7 @@ class OrderCards:
             await message.answer("Заказ не найден")
             return True
         if field == "draft":
-            self.repo.save_analysis(job_id, "draft_saved", "owner", {"draft": raw})
+            self.repo.save_analysis(job_id, "draft_saved", "owner", {"draft": raw}, owner_edit=True)
         elif field == "note":
             self.repo.set_job_note(job_id, "" if raw == "-" else raw)
         else:

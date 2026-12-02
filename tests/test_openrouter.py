@@ -310,3 +310,39 @@ async def test_alternate_provider_keeps_openrouter_fields_out(repo):
         assert calls == 2
     finally:
         await ai.close()
+
+
+@pytest.mark.parametrize("announcement,expected", [
+    ("Лендинг салона красоты с онлайн-записью", {"luna_booking"}),
+    ("Салону красоты нужна фотосессия для рекламы", set()),
+    ("Нужен голосовой ввод для macOS", {"voice_typer"}),
+    ("Нужно приложение под macOS для таблиц", set()),
+    ("Telegram помощник для личных напоминаний", {"faktum"}),
+    ("Каналу нужен ассистент для постинга", set()),
+])
+def test_case_requires_matching_user_task(announcement, expected):
+    assert set(relevant_cases(announcement)) == expected
+
+
+@pytest.mark.asyncio
+async def test_booking_draft_contains_only_matching_demo(repo):
+    announcement = "Нужен лендинг салона красоты с онлайн-записью"
+    demo = relevant_cases(announcement)["luna_booking"]
+
+    def respond(request):
+        system = json.loads(request.content)["messages"][0]["content"]
+        assert demo["url"] in system
+        assert "VoiceTyper" not in system
+        assert "Telegram и календарь не подключены" in system
+        result = {"draft": "Здравствуйте! Время подтверждает мастер или клиент выбирает свободное окно?",
+                  "case_id": "luna_booking"}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result)}}]})
+
+    ai = OpenRouter("fake-key", "test-model", repo, 1)
+    await ai.client.aclose()
+    ai.client = httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="https://openrouter.ai/api/v1")
+    try:
+        result = await ai.ask("draft", announcement)
+        assert result["draft"].endswith(demo["reply_line"] + " " + demo["url"])
+    finally:
+        await ai.close()

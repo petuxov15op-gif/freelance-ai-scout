@@ -261,10 +261,18 @@ class Repository:
             job.contact_method = contact["method"]
             job.contact_url = contact.get("url")
 
-    def save_analysis(self, job_id: int, kind: str, model: str, result: dict) -> None:
+    def save_analysis(self, job_id: int, kind: str, model: str, result: dict, *, owner_edit: bool = False) -> None:
         with transaction(self.factory) as db:
             existing = db.scalar(select(Analysis).where(Analysis.job_id == job_id, Analysis.kind == kind, Analysis.model == model))
             if existing:
+                if owner_edit:
+                    previous = existing.result
+                    observed = previous.get("edited_before_apply")
+                    has_baseline = "case_id" in previous or previous.get("offline_draft") or observed is not None
+                    if db.get(Job, job_id).applied_at is None and has_baseline:
+                        observed = bool(observed or previous["draft"].strip() != result["draft"].strip())
+                    if observed is not None:
+                        result = {**result, "edited_before_apply": observed}
                 existing.result = result
             else:
                 db.add(Analysis(job_id=job_id, kind=kind, model=model, result=result))

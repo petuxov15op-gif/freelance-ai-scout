@@ -216,7 +216,7 @@ def create_web_app(service, token: str, owner_id: int, public_url: str = "") -> 
                 text = data.get("draft")
                 if not isinstance(text, str) or not text.strip() or len(text) > 10000:
                     raise web.HTTPBadRequest(text="Текст отклика: от 1 до 10 000 символов")
-                repo.save_analysis(job.id, "draft_saved", "owner", {"draft": text})
+                repo.save_analysis(job.id, "draft_saved", "owner", {"draft": text}, owner_edit=True)
             elif saved and not draft_needs_refresh(saved.result):
                 text = saved.result["draft"]
             else:
