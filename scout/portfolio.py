@@ -2,6 +2,8 @@
 
 import re
 
+KWORK_PROFILE_URL = "https://kwork.ru/user/petuxov15"
+
 CASES = {
     "freelance_ai_scout": {
         "description": (

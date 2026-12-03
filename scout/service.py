@@ -16,7 +16,7 @@ from .core import (announcement_parts, beginner_ai_role, borderline_it_order, cl
                    kwork_excluded, kwork_project_url, office_required,
                    likely_job, offline_draft, sales_focus, synthetic_contact, mentions_platform, ongoing_role, potential_job, similar)
 from .models import Channel, Message
-from .outreach import OutreachService
+from .outreach import OutreachService, utc
 from .repository import Repository
 from .telegram import chat_search_term
 
@@ -722,7 +722,13 @@ class ScoutService:
                     self.repo.mark_message(message.id, "linked")
                     continue
                 auto_reply = self.outreach.target(channel, message, contact)
-                prepare_draft = auto_reply or (contact["status"] == "direct_free" and sales_focus(message.text)) or (priority and contact["status"] in {"direct_free", "platform_free"})
+                prepare_kwork_draft = (message.link and kwork_project_url([{"url": message.link}])
+                                       and utc(message.published_at) >= max(
+                                           datetime.fromisoformat(self.repo.setting("kwork_auto_start_at")),
+                                           datetime.now(timezone.utc) - timedelta(minutes=30)))
+                prepare_draft = (auto_reply or prepare_kwork_draft
+                                 or (contact["status"] == "direct_free" and sales_focus(message.text))
+                                 or (priority and contact["status"] in {"direct_free", "platform_free"}))
                 if prepare_draft:
                     deep, draft = await asyncio.gather(self.ai.ask("deep", message.text),
                                                        self.ai.ask("draft", message.text), return_exceptions=True)
@@ -788,7 +794,7 @@ class ScoutService:
             return
         if kwork and not allow_unconfirmed:
             started = datetime.fromisoformat(self.repo.setting("kwork_auto_start_at"))
-            published = message.published_at.replace(tzinfo=timezone.utc) if message.published_at.tzinfo is None else message.published_at
+            published = utc(message.published_at)
             if published < max(started, datetime.now(timezone.utc) - timedelta(minutes=30)):
                 return
         if not self.repo.claim_notification(job_id, kind):

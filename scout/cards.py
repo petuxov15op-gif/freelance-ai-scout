@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timezone
 from html import escape
 from zoneinfo import ZoneInfo
@@ -16,6 +17,10 @@ from .service import CONTACT_LABELS, EMPLOYMENT_LABELS, JOB_STATUS_LABELS, PRIOR
 
 log = logging.getLogger(__name__)
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+KWORK_DESIRED_BUDGET = re.compile(
+    r"\bжелаемый\s+бюджет\s*:\s*(?:до\s+)?([0-9]+(?:[ \u00a0\u202f][0-9]{3})*)\s*(?:₽|руб\.?(?!\w))",
+    re.IGNORECASE,
+)
 
 
 def safe(value, limit=300):
@@ -79,6 +84,10 @@ def card_keyboard(job_id, link=None, status="new", following=False, view="home",
             copy = (InlineKeyboardButton(text="📋 Скопировать отклик", copy_text=CopyTextButton(text=quick_draft))
                     if len(quick_draft) <= 256 else button("📋 Открыть отклик", "copy_draft"))
             rows.insert(0, [copy])
+    if kwork_link and view in {"draft", "copy"}:
+        rows.insert(0, [InlineKeyboardButton(text="↗ Открыть заказ на Kwork", url=kwork_link)])
+    if kwork_link and view in {"home", "draft", "copy"} and status in {"new", "interesting"}:
+        rows.append([InlineKeyboardButton(text="✅ Я отправил", callback_data=f"feedback:applied:{job_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -116,6 +125,18 @@ def card_text(repo, job_id, view="home", notice="", sample=False, quick_draft=No
     if analysis:
         parts.append(f"💰 <b>{safe(budget, 80)}</b>   ·   ⏱ {safe(data.get('deadline') or 'срок не указан', 70)}\n"
                      f"⭐ <b>{job.score}/100</b> · ИИ-рейтинг")
+    if kwork_link and source and view in {"home", "draft"}:
+        desired = KWORK_DESIRED_BUDGET.search(source.text)
+        if desired and not job.amount:
+            rubles = int("".join(desired[1].split()))
+            if rubles > 0:
+                price, fraction = divmod(rubles * 70, 100)
+                suggested = f"{price:,}".replace(",", " ")
+                if fraction:
+                    suggested += f",{fraction:02d}"
+                parts.append(f"Предлагаемая цена (70% желаемого бюджета): {suggested} ₽")
+        if data.get("effort"):
+            parts.append("Оценка трудозатрат: " + safe(data["effort"], 100))
     parts.append("Занятость: " + EMPLOYMENT_LABELS.get(job.employment_type, job.employment_type))
     parts.append(f"{'👀 Отслеживается' if job.saved else 'Не отслеживается'}\n"
                  f"{JOB_STATUS_LABELS.get(job.status, '🆕 Новый')}\n"

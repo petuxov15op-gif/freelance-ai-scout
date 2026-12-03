@@ -64,7 +64,7 @@ async def test_kwork_card_links_to_telegram_post_channel_and_kwork(repo):
     channel = repo.candidate(902, "freelancers_kwork", "Kwork заказы", "", None, 70, "", [])
     repo.transition_channel(channel.id, "approved")
     published = datetime(2026, 11, 17, 12, 30, tzinfo=timezone.utc)
-    message = repo.save_message(channel.id, 77, "Нужен лендинг для салона красоты",
+    message = repo.save_message(channel.id, 77, "Нужен лендинг для салона красоты. Желаемый бюджет: до 5 000 ₽",
                                 "https://kwork.ru/projects/3273402/view", published, {})
     job, _ = repo.attach_job(message)
     repo.save_analysis(job.id, "deep", "test", {"title": "Лендинг", "score": 80,
@@ -79,7 +79,20 @@ async def test_kwork_card_links_to_telegram_post_channel_and_kwork(repo):
     assert rows[2][1].url == "https://t.me/freelancers_kwork"
     assert rows[3][0].url == "https://kwork.ru/projects/3273402/view"
     assert "17.11.2026 17:30 Екб" in sent.args[1]
+    assert "3 500 ₽" in sent.args[1]
     assert source_links(repo, job.id)[0] == rows[2][0].url
+    draft = "Текст отклика. " * 25
+    repo.save_analysis(job.id, "draft_saved", "owner", {"draft": draft})
+    tap = callback(job, "card:copy_draft:{id}")
+    cards = OrderCards(service)
+    await cards.handle(tap)
+    copy_view = tap.message.edit_text.await_args
+    assert copy_view.args[0] == draft
+    buttons = copy_view.kwargs["reply_markup"].inline_keyboard
+    assert buttons[0][0].url == rows[3][0].url
+    tap.data = buttons[-1][0].callback_data
+    await cards.handle(tap)
+    assert repo.job(job.id).status == "applied"
 
 
 @pytest.mark.asyncio

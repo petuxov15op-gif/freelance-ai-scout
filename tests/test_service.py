@@ -10,7 +10,7 @@ from scout.ai import DRAFT_VERSION
 from scout.bot import create_router, job_keyboard
 from scout.core import contact_options
 from scout.models import Channel, Message, MonitoringState
-from scout.outreach import outreach_username
+from scout.outreach import KWORK_PROFILE_URL, outreach_username
 from scout.portfolio import CASES
 from scout.service import DISCOVERY_GROUPS, ScoutService, discovery_fit
 from scout.telegram import chat_search_term
@@ -424,6 +424,9 @@ async def test_priority_order_has_fallback_reply_when_generation_fails(repo):
 
 @pytest.mark.parametrize(("body", "links", "expected"), [
     ("Пишите @client12345", [], "client12345"),
+    ("ТГ: @client12345", [], "client12345"),
+    ("Telegram: https://t.me/client12345", [], "client12345"),
+    ("Telegram-канал: @client12345", [], None),
     ("Контакты: @client12345 и @other54321", [], None),
     ("Контакты: @first_last_12", [], None),
     ("Платный отклик. Пишите @client12345", [], None),
@@ -463,7 +466,7 @@ async def test_auto_application_reply_and_report(repo):
     service.outreach.set_enabled(True)
     old = now - timedelta(hours=1)
     published = datetime.now(timezone.utc)
-    body = "Нужен лендинг для кафе. Контакт для отклика: @client12345"
+    body = "Нужен лендинг для кафе. ТГ: @client12345"
     for number, text, date in ((1, "Нужен сайт для врача. Контакт: @doctor1234", old),
                                (2, body, published), (3, body, published)):
         item = SimpleNamespace(id=number, raw_text=text, date=date, media=None, fwd_from=None)
@@ -478,6 +481,7 @@ async def test_auto_application_reply_and_report(repo):
     source.send_outreach.assert_awaited_once()
     sent = source.send_outreach.await_args.args[1]
     assert sent.startswith("Здравствуйте!")
+    assert sent.count(KWORK_PROFILE_URL) == 1
     assert all(case["url"] not in sent for case in CASES.values())
     job = next(job for job in repo.jobs() if job.status == "applied")
 
@@ -940,6 +944,9 @@ async def test_kwork_fast_monitor_sends_only_fresh_it_orders(repo):
     class AI(FakeAI):
         async def ask(self, kind, text):
             kinds.append(kind)
+            if kind == "draft":
+                return {"draft": "Добрый день! Могу сверстать меню кафе и проверить его на телефоне.",
+                        "case_id": None, "draft_version": DRAFT_VERSION}
             return await super().ask(kind, text)
 
     bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=42)))
@@ -955,6 +962,8 @@ async def test_kwork_fast_monitor_sends_only_fresh_it_orders(repo):
     await service.monitor_kwork()
     bot.send_message.assert_awaited_once()
     assert repo.job_link(repo.jobs()[0].id) == "https://kwork.ru/projects/3273402/view"
+    assert "Готовый отклик" in bot.send_message.await_args.args[1]
+    assert bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard[0][0].copy_text.text.startswith("Добрый день!")
 
     posts.append(SimpleNamespace(id=3, raw_text="Нужен бот для накрутки лайков и просмотров",
                                  date=datetime.now(timezone.utc), media=None, fwd_from=None, entities=None,

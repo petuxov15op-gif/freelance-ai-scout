@@ -5,6 +5,8 @@ import re
 from difflib import SequenceMatcher
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
+TELEGRAM_CONTACT_LABEL = r"\b(?:тг|телеграм|telegram)[ \t]*:"
+
 
 def normalize_text(value: str) -> str:
     value = re.sub(r"https?://\S+", " ", value.lower())
@@ -250,7 +252,8 @@ def contact_options(text: str, links: list[dict] | None = None, source_username:
     """Classify only contact paths evidenced by the announcement or its entities."""
     options = []
     source = (source_username or "").lower()
-    invitation = r"(?:пишите|напишите|написать|свяжитесь|связаться|контакт|отклик|личк|dm\b|apply|contact|email|почт)"
+    invitation = (r"(?:пишите|напишите|написать|свяжитесь|связаться|контакт|отклик|личк|dm\b|apply|contact|email|почт|"
+                  + TELEGRAM_CONTACT_LABEL + ")")
     evidence = text + " " + " ".join(link.get("label", "") for link in links or [])
     paid = bool(re.search(r"(?<!\w)(?:платн\w*\s+отклик|оплат\w*\s+(?:за\s+)?отклик|отклик\w*\s+за\s+\d|paid\s+application)", evidence, re.I))
     free = bool(re.search(r"(?:бесплатн\w*\s+отклик|отклик\w*\s+бесплатн|free\s+to\s+apply)", evidence, re.I))

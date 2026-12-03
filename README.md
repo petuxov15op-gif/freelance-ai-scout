@@ -15,7 +15,9 @@ A personal Telegram bot that monitors owner-approved channels for relevant freel
 - Groups reposts when the contact or source supports the match, tracks rejection reasons and manual application statuses, shows 7-day, 30-day, and all-time analytics, and prepares reply drafts for owner review.
 - Sends native interactive order cards with follow/unfollow, reply draft, analysis, source, rejection, status, note, and price actions. Analysis and drafts open in the same message; choices and edited drafts persist in SQLite. No Mini App, domain, or tunnel is required for these cards.
 
-**Bot → Auto applications** shows the day's recipients, sent applications and incoming replies. Enable it there to contact a single listed personal Telegram account per new eligible job using the Telegram user session. The application includes the verified portfolio links. The bot alerts the owner when a tracked client replies and sends a daily report at 21:00 Yekaterinburg time. Set `OUTREACH_PORTFOLIO_URLS` to space-separated public HTTPS links to override the default portfolio.
+**Bot → Auto applications** shows the day's recipients, sent applications and incoming replies. Enable it there to contact a single listed personal Telegram account per new eligible job using the Telegram user session. The first message includes the Kwork profile link and can include a relevant verified case. Set `OUTREACH_PORTFOLIO_URLS` to space-separated public HTTPS links to limit which verified cases are included. The bot alerts the owner when a tracked client replies and sends a daily report at 21:00 Yekaterinburg time.
+
+For fresh Kwork projects, Scout prepares a reply draft and keeps the project link and the sent-status button in the draft view. Submit the proposal on Kwork, then mark it as sent in Scout.
 
 ## Stack
 

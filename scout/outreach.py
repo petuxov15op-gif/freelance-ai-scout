@@ -11,9 +11,9 @@ from aiogram.types import LinkPreviewOptions
 from telethon.errors import PeerFloodError, RPCError
 
 from .ai import draft_problem
-from .core import contact_options, review_conditions, synthetic_contact
+from .core import TELEGRAM_CONTACT_LABEL, contact_options, review_conditions, synthetic_contact
 from .models import utcnow
-from .portfolio import CASES, relevant_cases
+from .portfolio import CASES, KWORK_PROFILE_URL, relevant_cases
 from .repository import OUTREACH_UNCONFIRMED
 from .telegram import USERNAME
 
@@ -23,7 +23,7 @@ LOCAL_ZONE = ZoneInfo("Asia/Yekaterinburg")
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 INVITATION = re.compile(
     r"\b(?:пишите|напишите|написать|контакт\w*|связаться|отклик\w*|в\s+личк\w*|dm|apply|contact)\b"
-    r"|(?:для\s+связи|связь\s*:|➡)", re.I
+    r"|(?:для\s+связи|связь\s*:|➡)|" + TELEGRAM_CONTACT_LABEL, re.I
 )
 HANDLE = re.compile(r"(?<![\w/])(?:@|https://t\.me/)([A-Za-z][A-Za-z0-9_]{4,31})\b(?![?#]|/[^\s.,)])", re.I)
 NO_DMS = re.compile(r"\bне\s+(?:пишите|писать|откликайтесь|беспокойте|связывайтесь)\b", re.I)
@@ -88,12 +88,13 @@ class OutreachService:
         raw = raw.strip()
         for case in CASES.values():
             raw = raw.removesuffix("\n" + case["reply_line"] + " " + case["url"]).strip()
-        if UNAPPROVED_LINK.search(raw) or draft_problem(raw, message.text):
+        if not raw or UNAPPROVED_LINK.search(raw) or draft_problem(raw, message.text):
             return
         text = raw
         case = relevant_cases(message.text).get(draft.get("case_id"))
         if case and (not self.portfolio_urls or case["url"] in self.portfolio_urls):
             text += "\n" + case["reply_line"] + " " + case["url"]
+        text += "\nМой профиль на Kwork: " + KWORK_PROFILE_URL
         async with self.lock:
             username = self.target(channel, message, contact)
             if username:
